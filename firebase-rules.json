@@ -1,0 +1,20 @@
+{
+  "rules": {
+    "scores": {
+      "$difficulty": {
+        ".read": "$difficulty.matches(/^[0-3]$/)",
+        ".indexOn": "score",
+        "$id": {
+          ".write": "$difficulty.matches(/^[0-3]$/) && $id.matches(/^[0-9a-f]{20}$/) && !data.exists() && newData.exists()",
+          ".validate": "newData.hasChildren(['n', 'score', 'floor', 'combo', 't'])",
+          "n": { ".validate": "newData.isString() && newData.val().matches(/^[A-Z0-9]{3}$/)" },
+          "score": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() > 0 && newData.val() <= 100000000" },
+          "floor": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 0 && newData.val() <= 100000" },
+          "combo": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 0 && newData.val() <= 100000" },
+          "t": { ".validate": "newData.val() === now" },
+          "$other": { ".validate": false }
+        }
+      }
+    }
+  }
+}

@@ -60,7 +60,7 @@ const DEF_KEYS=()=>({
   jump:[{c:'Space',l:'SPACE'},{c:'ArrowUp',l:'\x03'}],
   pause:[{c:'KeyP',l:'P'},null]});
 const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
-const DEF=()=>({diff:1,runner:0,music:7,sfx:8,crt:true,fx:!reduced,keys:DEF_KEYS(),scores:[[],[],[],[]],name:'AAA'});
+const DEF=()=>({diff:1,runner:0,music:7,sfx:8,crt:true,fx:!reduced,keys:DEF_KEYS(),scores:[[],[],[],[]],name:'AAA',outbox:[]});
 const LS='neon-ascent-v1';
 let save=DEF();
 try{
@@ -68,10 +68,53 @@ try{
   if(d){save=Object.assign(save,d);
     for(const a of ACTIONS)if(!Array.isArray(save.keys?.[a]))save.keys=DEF_KEYS();
     if(!Array.isArray(save.scores)||save.scores.length!==4)save.scores=[[],[],[],[]];
+    if(!Array.isArray(save.outbox))save.outbox=[];
     save.diff=clamp(save.diff|0,0,3);save.runner=clamp(save.runner|0,0,2)}
 }catch(e){}
 function store(){try{localStorage.setItem(LS,JSON.stringify(save))}catch(e){}}
 const bestOf=d=>save.scores[d][0]?.score||0;
+
+/* ---------- world scores: a shared board every player reads and adds to ----------
+   ONLINE is a Firebase Realtime Database address. It is public by design: the
+   database rules (firebase-rules.json) only let players read, and add valid new
+   rows. Leave it empty to play with local scores only. */
+const ONLINE='https://neon-ascent-de5da-default-rtdb.europe-west1.firebasedatabase.app';
+const world=[0,1,2,3].map(()=>({rows:[],state:'idle',at:-1e9})); /* one board per difficulty; state: idle, load, ok, fail */
+const net=(path,opt)=>fetch(ONLINE+path,{...opt,cache:'no-store',signal:AbortSignal.timeout(8000)});
+const goodRow=r=>r&&/^[A-Z0-9]{3}$/.test(r.n)&&['score','floor','combo'].every(k=>Number.isSafeInteger(r[k])&&r[k]>=0);
+async function loadWorld(d,force){
+  const b=world[d],now=performance.now();
+  if(!ONLINE||(!force&&(b.state==='load'||now-b.at<20000)))return;
+  const n=b.n=(b.n||0)+1;b.state='load';b.at=now; /* only the newest request may fill the board */
+  try{
+    const r=await net('/scores/'+d+'.json?orderBy="score"&limitToLast=8');if(!r.ok)throw 0;
+    const j=await r.json();if(n!==b.n)return;
+    b.rows=Object.entries(j||{}).filter(e=>goodRow(e[1])).map(([id,v])=>({id,n:v.n,score:v.score,floor:v.floor,combo:v.combo})).sort((x,y)=>y.score-x.score);
+    b.state='ok';
+  }catch(e){if(n===b.n)b.state='fail'}
+}
+/* finished runs wait in save.outbox until the server has them, so a run played offline is sent later.
+   Each has its own id and rows cannot be overwritten, so sending one twice never doubles it. */
+let sending=false;
+async function sendScores(){
+  if(!ONLINE||sending)return;sending=true;const sent=new Set();
+  try{
+    while(save.outbox.length){
+      const{d,id,...row}=save.outbox[0];
+      const r=await net('/scores/'+d+'/'+id+'.json',{method:'PUT',body:JSON.stringify({...row,t:{'.sv':'timestamp'}})});
+      if(!r.ok&&(r.status>=500||r.status===408||r.status===429||r.status===402||r.status===404))break; /* server trouble: keep it for later */
+      save.outbox.shift();store();sent.add(d); /* saved, or refused for good */
+    }
+  }catch(e){}
+  sending=false;for(const d of sent)loadWorld(d,true);
+}
+function queueScore(d,row){
+  if(!ONLINE)return'';
+  const id=Array.from(crypto.getRandomValues(new Uint8Array(10)),b=>b.toString(16).padStart(2,'0')).join('');
+  save.outbox.push({d,id,...row});if(save.outbox.length>40)save.outbox.shift();return id;
+}
+const refresh=d=>{sendScores();loadWorld(d)};
+addEventListener('online',sendScores);
 
 /* ---------- view: whole device pixels per art pixel ---------- */
 const stage=document.getElementById('stage'),C=document.getElementById('c'),crt=document.getElementById('crt');
@@ -614,9 +657,9 @@ function pollPad(){
 }
 
 /* ---------- screens ---------- */
-let screen='boot',sel=0,from='title',hits=[],capture=null,slot=0,guard=0,over=null,entry=null,scoreTab=1;
+let screen='boot',sel=0,from='title',hits=[],capture=null,slot=0,guard=0,over=null,entry=null,scoreTab=1,scoreWorld=!!ONLINE;
 function go(s,i=0){screen=s;sel=i;capture=null;hits=[];guard=.18;if(s!=='play')C.style.cursor='default'}
-function boot(){audioInit();fx.ok();go('title')}
+function boot(){audioInit();fx.ok();go('title');refresh(save.diff)}
 function startRun(){fx.ok();newRun();down.clear();buffer=0;go('play');muffle(false);music('play');C.style.cursor='none'}
 function pauseGame(){if(screen!=='play'||w.dead)return;go('pause');fx.back();muffle(true);tz.left=tz.right=tz.jump=false;ptr.clear()}
 function resume(){fx.ok();go('play');down.clear();buffer=0;muffle(false);C.style.cursor='none'}
@@ -624,18 +667,21 @@ function quit(){fx.back();w=null;A.hot=0;A.bpm=100;go('title');muffle(false);mus
 function finish(){
   const s=score(),L=save.scores[w.diff];
   over={score:s,floor:w.best,combo:w.bestCombo,chips:w.chips,time:w.t,diff:w.diff,rec:s>bestOf(w.diff)&&s>0};
-  const q=s>0&&(L.length<8||s>L[L.length-1].score);
+  const G=world[w.diff],top=L=>L.length<8||s>L[L.length-1].score,q=s>0&&(top(L)||(G.state==='ok'&&top(G.rows)));
+  loadWorld(w.diff);
   entry=q?{n:save.name.padEnd(3,'A').slice(0,3).split(''),i:0}:null;
   go('over');guard=.7;A.hot=0;over.rec?fx.record():fx.over();
 }
 function commit(){
   save.name=entry.n.join('');const L=save.scores[over.diff],row={n:save.name,score:over.score,floor:over.floor,combo:over.combo};
-  L.push(row);L.sort((a,b)=>b.score-a.score);L.length=Math.min(L.length,8);over.rank=L.indexOf(row)+1;entry=null;store();fx.ok();sel=0;guard=.2;A.bpm=100;music('menu');
+  L.push(row);L.sort((a,b)=>b.score-a.score);L.length=Math.min(L.length,8);over.rank=L.indexOf(row)+1;entry=null;over.id=queueScore(over.diff,row);store();sendScores();fx.ok();sel=0;guard=.2;A.bpm=100;music('menu');
 }
 const cyc=(k,n)=>d=>{save[k]=mod(save[k]+d,n);store();fx.move()};
 const vol=k=>d=>{save[k]=clamp(save[k]+d,0,10);volumes();store();fx.move()};
 const tog=k=>()=>{save[k]=!save[k];store();fx.move()};
-function sub(s){return()=>{from=screen;fx.ok();go(s);if(s==='scores')scoreTab=save.diff}}
+function sub(s){return()=>{from=screen;fx.ok();go(s);if(s==='scores')showScores(save.diff)}}
+function showScores(d){scoreTab=d;refresh(d)}
+function flipBoard(){scoreWorld=!scoreWorld;fx.move();refresh(scoreTab)}
 function back(){fx.back();const f=from;go(f==='play'?'pause':f)}
 function fullscreen(){fx.ok();try{(document.fullscreenElement?document.exitFullscreen():stage.requestFullscreen())?.catch?.(()=>{})}catch(e){}}
 function items(){
@@ -674,7 +720,7 @@ function nav(c,e){
     else if((c==='ArrowLeft'||c==='ArrowRight')&&sel<4){slot^=1;fx.move()}
     else if(ok){if(sel<4){capture={a:ACTIONS[sel],s:slot};fx.ok()}else sel===4?resetKeys():back()}
     else if(esc)back();return}
-  if(screen==='scores'){if(c==='ArrowLeft'||c==='ArrowRight'){scoreTab=mod(scoreTab+(c==='ArrowLeft'?-1:1),4);fx.move()}else if(ok||esc)back();return}
+  if(screen==='scores'){if(c==='ArrowLeft'||c==='ArrowRight'){showScores(mod(scoreTab+(c==='ArrowLeft'?-1:1),4));fx.move()}else if(ONLINE&&(c==='ArrowUp'||c==='ArrowDown'))flipBoard();else if(ok||esc)back();return}
   if(screen==='how'){if(ok||esc)back();return}
   const L=items(),it=L[sel];if(!it)return;
   if(c==='ArrowUp'||c==='ArrowDown'){sel=mod(sel+(c==='ArrowUp'?-1:1),L.length);fx.move()}
@@ -773,12 +819,14 @@ function drawScreen(){
     txt(capture?'ESC CANCELS':'ENTER REBINDS. ESC ALWAYS PAUSES.',x+18,y+160,DIM);txt('GAMEPADS WORK TOO.',x+18,y+172,DIM);
   }
   if(screen==='scores'){
-    const d=DIFFS[scoreTab],L=save.scores[scoreTab],[x,y]=box(300,206,d.col);head('HIGH SCORES',x+18,y+14,d.col);
-    DIFFS.forEach((q,i)=>{const bx=x+16+i*67;if(i===scoreTab)R(q.col,bx-3,y+40,62,13);txt(q.name,bx+28,y+43,i===scoreTab?'#07040f':DIM,1,.5,i!==scoreTab);hits.push({x:bx-3,y:y+36,w:64,h:20,fn:()=>{scoreTab=i;fx.move()}})});
+    const d=DIFFS[scoreTab],G=world[scoreTab],L=scoreWorld?G.rows:save.scores[scoreTab],[x,y]=box(300,206,d.col);head('HIGH SCORES',x+18,y+14,d.col);
+    if(ONLINE){button('WORLD',x+176,y+18,scoreWorld,()=>{if(!scoreWorld)flipBoard()});button('MINE',x+232,y+18,!scoreWorld,()=>{if(scoreWorld)flipBoard()})}
+    DIFFS.forEach((q,i)=>{const bx=x+16+i*67;if(i===scoreTab)R(q.col,bx-3,y+40,62,13);txt(q.name,bx+28,y+43,i===scoreTab?'#07040f':DIM,1,.5,i!==scoreTab);hits.push({x:bx-3,y:y+36,w:64,h:20,fn:()=>{showScores(i);fx.move()}})});
     txt('SCORE',x+136,y+62,DIM,1,1);txt('FLOOR',x+206,y+62,DIM,1,1);txt('COMBO',x+276,y+62,DIM,1,1);
-    if(!L.length)txt('NO RUNS LOGGED YET',x+150,y+112,WHT,1,.5);
-    L.forEach((r,i)=>{const yy=y+76+i*12,c=i?WHT:YEL;txt(i+1,x+18,yy,DIM);txt(r.n,x+34,yy,c);txt(r.score,x+136,yy,c,1,1);txt(r.floor,x+206,yy,CYN,1,1);txt(r.combo,x+276,yy,MAG,1,1)});
+    if(!L.length)txt(!scoreWorld||G.state==='ok'?'NO RUNS LOGGED YET':G.state==='fail'?'WORLD SCORES ARE OUT OF REACH':'CONNECTING...',x+150,y+112,WHT,1,.5);
+    L.forEach((r,i)=>{const yy=y+76+i*12,c=i?WHT:YEL;if(scoreWorld&&over&&over.id===r.id)R('#2a2352',x+12,yy-2,270,11);txt(i+1,x+18,yy,DIM);txt(r.n,x+34,yy,c);txt(r.score,x+136,yy,c,1,1);txt(r.floor,x+206,yy,CYN,1,1);txt(r.combo,x+276,yy,MAG,1,1)});
     button('BACK',x+12,y+184,true,back);
+    if(ONLINE)txt(touch?'':'\x03 \x04 WORLD / MINE',x+282,y+184,DIM,1,1);
   }
   if(screen==='how'){
     const[x,y]=box(308,224,MAG);head('HOW TO PLAY',x+18,y+14,MAG);
@@ -798,7 +846,7 @@ function drawScreen(){
       entry.n.forEach((c,i)=>{const bx=x+24+i*34,on=i===entry.i;txt(c,bx,y+160,on?YEL:WHT,3);if(on&&mod(clock,.6)<.4)R(YEL,bx,y+185,15,2);
         hits.push({x:bx-8,y:y+150,w:32,h:40,fn:()=>{entry.i===i?nav('ArrowUp',{key:''}):entry.i=i}})});
       button('SAVE',x+150,y+166,true,()=>{if(guard<=0)commit()});txt('TYPE OR USE \x03 \x04. ENTER SAVES.',x+18,y+197,DIM);
-    }else{if(o.rank)txt('RANK '+o.rank,x+252,y+42,YEL,1,1);list(x+18,y+146,234)}
+    }else{const wr=o.id?world[o.diff].rows.findIndex(r=>r.id===o.id)+1:0;if(o.rank)txt((ONLINE?'MY RANK ':'RANK ')+o.rank,x+252,y+42,YEL,1,1);if(wr)txt('WORLD RANK '+wr,x+252,y+54,CYN,1,1);list(x+18,y+146,234)}
   }
 }
 
