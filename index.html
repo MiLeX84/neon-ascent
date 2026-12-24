@@ -78,7 +78,7 @@ const bestOf=d=>save.scores[d][0]?.score||0;
    ONLINE is a Firebase Realtime Database address. It is public by design: the
    database rules (firebase-rules.json) only let players read, and add valid new
    rows. Leave it empty to play with local scores only. */
-const ONLINE='';
+const ONLINE='https://neon-ascent-de5da-default-rtdb.europe-west1.firebasedatabase.app';
 const world=[0,1,2,3].map(()=>({rows:[],state:'idle',at:-1e9})); /* one board per difficulty; state: idle, load, ok, fail */
 const net=(path,opt)=>fetch(ONLINE+path,{...opt,cache:'no-store',signal:AbortSignal.timeout(8000)});
 const goodRow=r=>r&&/^[A-Z0-9]{3}$/.test(r.n)&&['score','floor','combo'].every(k=>Number.isSafeInteger(r[k])&&r[k]>=0);
